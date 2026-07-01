@@ -2110,6 +2110,7 @@ private:
         res->res_type          = slot.task->params.res_type;
         res->oaicompat_model   = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+        res->responses_custom_tool_names = slot.task->params.responses_custom_tool_names;
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -2165,6 +2166,7 @@ private:
         res->res_type          = slot.task->params.res_type;
         res->oaicompat_model   = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+        res->responses_custom_tool_names = slot.task->params.responses_custom_tool_names;
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -4092,6 +4094,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     int32_t sse_ping_interval = params.sse_ping_interval;
 
     try {
+        const std::vector<std::string> responses_custom_tool_names =
+            res_type == TASK_RESPONSE_TYPE_OAI_RESP
+                ? json_value(data, SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES, std::vector<std::string>())
+                : std::vector<std::string>();
+
+        json data_without_internal_metadata;
+        const json * task_data = &data;
+        if (data.contains(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES)) {
+            data_without_internal_metadata = data;
+            data_without_internal_metadata.erase(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES);
+            task_data = &data_without_internal_metadata;
+        }
+
         std::vector<server_task> tasks;
 
         const auto & prompt = data.at("prompt");
@@ -4136,7 +4151,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     params,
                     meta->slot_n_ctx,
                     meta->logit_bias_eog,
-                    data);
+                    *task_data);
 
             task.params.message_spans = task.tokens.find_message_spans(delimiters);
 
@@ -4147,6 +4162,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+            if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                task.params.responses_custom_tool_names = responses_custom_tool_names;
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
@@ -4780,12 +4798,19 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        const std::vector<std::string> responses_custom_tool_names =
+            json_value(body, SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES, std::vector<std::string>());
+        // Chat parsing copies unknown fields into llama params; keep this marker private to Responses rendering.
+        body.erase(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES);
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
             files);
+        if (!responses_custom_tool_names.empty()) {
+            body_parsed[SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES] = responses_custom_tool_names;
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -5342,6 +5367,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const l
             {
                 is_oai = true;
                 body = server_chat_convert_responses_to_chatcmpl(body);
+                body.erase(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES);
             } break;
         case TASK_RESPONSE_TYPE_ANTHROPIC:
             {

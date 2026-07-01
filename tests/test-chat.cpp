@@ -8,6 +8,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-task.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
 #include "common.h"
@@ -23,6 +24,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using json = nlohmann::ordered_json;
 
@@ -1812,6 +1814,7 @@ static void test_convert_responses_to_chatcmpl() {
         json input = json::parse(R"({
             "input": "Hello",
             "model": "test-model",
+            "__llama_responses_custom_tool_names": ["spoofed"],
             "max_output_tokens": 100
         })");
 
@@ -1819,10 +1822,11 @@ static void test_convert_responses_to_chatcmpl() {
 
         assert_equals(true, result.contains("max_tokens"));
         assert_equals(false, result.contains("max_output_tokens"));
+        assert_equals(false, result.contains(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES));
         assert_equals(100, result.at("max_tokens").get<int>());
     }
 
-    // Test mixed Responses tools: convert only function tools
+    // Test mixed Responses tools: convert function and custom tools
     {
         json input = json::parse(R"({
             "input": "Hello",
@@ -1830,6 +1834,11 @@ static void test_convert_responses_to_chatcmpl() {
             "tools": [
                 {
                     "type": "web_search"
+                },
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a patch"
                 },
                 {
                     "type": "function",
@@ -1863,12 +1872,174 @@ static void test_convert_responses_to_chatcmpl() {
 
         assert_equals(true, result.contains("tools"));
         assert_equals(true, result.at("tools").is_array());
-        assert_equals((size_t)1, result.at("tools").size());
+        assert_equals((size_t)2, result.at("tools").size());
 
-        const auto & tool = result.at("tools")[0];
-        assert_equals(std::string("function"), tool.at("type").get<std::string>());
-        assert_equals(std::string("get_weather"), tool.at("function").at("name").get<std::string>());
-        assert_equals(true, tool.at("function").at("strict").get<bool>());
+        const auto & custom_tool = result.at("tools")[0];
+        assert_equals(std::string("function"), custom_tool.at("type").get<std::string>());
+        assert_equals(std::string("apply_patch"), custom_tool.at("function").at("name").get<std::string>());
+        assert_equals(std::string("Apply a patch"), custom_tool.at("function").at("description").get<std::string>());
+        assert_equals(true, custom_tool.at("function").at("strict").get<bool>());
+
+        const auto & custom_params = custom_tool.at("function").at("parameters");
+        assert_equals(std::string("object"), custom_params.at("type").get<std::string>());
+        assert_equals(std::string("string"), custom_params.at("properties").at("input").at("type").get<std::string>());
+        assert_equals(false, custom_params.at("additionalProperties").get<bool>());
+
+        const auto & function_tool = result.at("tools")[1];
+        assert_equals(std::string("function"), function_tool.at("type").get<std::string>());
+        assert_equals(std::string("get_weather"), function_tool.at("function").at("name").get<std::string>());
+        assert_equals(true, function_tool.at("function").at("strict").get<bool>());
+
+        assert_equals(true, result.contains(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES));
+        assert_equals((size_t)1, result.at(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES).size());
+        assert_equals(std::string("apply_patch"), result.at(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES)[0].get<std::string>());
+    }
+
+    // Test Responses Lite additional_tools input item
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "apply_patch",
+                            "description": "Apply a patch"
+                        }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "Hello"
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)1, result.at("messages").size());
+        assert_equals(std::string("user"), result.at("messages")[0].at("role").get<std::string>());
+        assert_equals((size_t)1, result.at("tools").size());
+        assert_equals(std::string("apply_patch"), result.at("tools")[0].at("function").at("name").get<std::string>());
+        assert_equals(std::string("apply_patch"), result.at(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES)[0].get<std::string>());
+    }
+
+    // Test custom tool call history conversion and output rendering
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_123",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** End Patch"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_123",
+                    "output": "ok"
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+        const auto & tool_call = result.at("messages")[0].at("tool_calls")[0];
+
+        assert_equals(std::string("function"), tool_call.at("type").get<std::string>());
+        assert_equals(std::string("call_123"), tool_call.at("id").get<std::string>());
+        assert_equals(std::string("apply_patch"), tool_call.at("function").at("name").get<std::string>());
+
+        const json arguments = json::parse(tool_call.at("function").at("arguments").get<std::string>());
+        assert_equals(std::string("*** Begin Patch\n*** End Patch"), arguments.at("input").get<std::string>());
+        assert_equals(std::string("tool"), result.at("messages")[1].at("role").get<std::string>());
+        assert_equals(std::string("call_123"), result.at("messages")[1].at("tool_call_id").get<std::string>());
+        assert_equals(std::string("ok"), result.at("messages")[1].at("content").get<std::string>());
+
+        common_chat_tool_call parsed_call;
+        parsed_call.id = "abc";
+        parsed_call.name = "apply_patch";
+        parsed_call.arguments = tool_call.at("function").at("arguments").get<std::string>();
+
+        const std::vector<std::string> custom_tool_names = {"apply_patch"};
+        const json output_item = server_chat_responses_tool_call_output_item(parsed_call, custom_tool_names, false);
+        assert_equals(std::string("custom_tool_call"), output_item.at("type").get<std::string>());
+        assert_equals(std::string("completed"), output_item.at("status").get<std::string>());
+        assert_equals(std::string("call_abc"), output_item.at("call_id").get<std::string>());
+        assert_equals(std::string("*** Begin Patch\n*** End Patch"), output_item.at("input").get<std::string>());
+
+        common_chat_tool_call malformed_call = parsed_call;
+        malformed_call.arguments = R"({"input":"kept","extra":true})";
+        const json malformed_item = server_chat_responses_tool_call_output_item(malformed_call, custom_tool_names, false);
+        assert_equals(malformed_call.arguments, malformed_item.at("input").get<std::string>());
+
+        const json in_progress_item = server_chat_responses_tool_call_output_item(parsed_call, custom_tool_names, true);
+        assert_equals(std::string("custom_tool_call"), in_progress_item.at("type").get<std::string>());
+        assert_equals(std::string("in_progress"), in_progress_item.at("status").get<std::string>());
+        assert_equals(std::string(""), in_progress_item.at("input").get<std::string>());
+
+        const json function_item = server_chat_responses_tool_call_output_item(parsed_call, {}, false);
+        assert_equals(std::string("function_call"), function_item.at("type").get<std::string>());
+        assert_equals(parsed_call.arguments, function_item.at("arguments").get<std::string>());
+    }
+
+    // Test custom/function name conflict is rejected
+    {
+        json input = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "apply_patch"
+                },
+                {
+                    "type": "function",
+                    "name": "apply_patch"
+                }
+            ]
+        })");
+
+        try {
+            server_chat_convert_responses_to_chatcmpl(input);
+            throw std::runtime_error("Expected conflicting tool names to fail");
+        } catch (const std::invalid_argument & e) {
+            assert_contains(e.what(), "conflicts");
+        }
+    }
+
+    // Test duplicate custom tool names are rejected
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "apply_patch"
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model",
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "apply_patch"
+                }
+            ]
+        })");
+
+        try {
+            server_chat_convert_responses_to_chatcmpl(input);
+            throw std::runtime_error("Expected duplicate custom tool names to fail");
+        } catch (const std::invalid_argument & e) {
+            assert_contains(e.what(), "duplicate");
+        }
     }
 
     // Test non-function Responses tools are ignored
@@ -1897,6 +2068,58 @@ static void test_convert_responses_to_chatcmpl() {
         json result = server_chat_convert_responses_to_chatcmpl(input);
 
         assert_equals(false, result.contains("tools"));
+    }
+}
+
+static void test_responses_custom_tool_streaming() {
+    LOG_DBG("%s\n", __func__);
+
+    common_chat_msg_diff tool_diff;
+    tool_diff.tool_call_delta.id = "abc";
+    tool_diff.tool_call_delta.name = "apply_patch";
+    tool_diff.tool_call_delta.arguments = R"({"input":"*** Begin Patch\n*** End Patch"})";
+
+    {
+        server_task_result_cmpl_partial result;
+        result.responses_custom_tool_names = {"apply_patch"};
+        result.oaicompat_msg_diffs = {tool_diff};
+
+        const json events = result.to_json_oaicompat_resp();
+
+        assert_equals((size_t)1, events.size());
+        assert_equals(std::string("response.output_item.added"), events[0].at("event").get<std::string>());
+        const json & item = events[0].at("data").at("item");
+        assert_equals(std::string("custom_tool_call"), item.at("type").get<std::string>());
+        assert_equals(std::string(""), item.at("input").get<std::string>());
+    }
+
+    {
+        common_chat_msg_diff args_only = tool_diff;
+        args_only.tool_call_delta.id = "";
+        args_only.tool_call_delta.name = "";
+
+        server_task_result_cmpl_partial result;
+        result.responses_custom_tool_names = {"apply_patch"};
+        result.oai_resp_fc_name = "apply_patch";
+        result.oaicompat_msg_diffs = {args_only};
+
+        const json events = result.to_json_oaicompat_resp();
+
+        assert_equals((size_t)0, events.size());
+    }
+
+    {
+        server_task_result_cmpl_partial result;
+        result.oaicompat_msg_diffs = {tool_diff};
+
+        const json events = result.to_json_oaicompat_resp();
+
+        assert_equals((size_t)2, events.size());
+        assert_equals(std::string("response.output_item.added"), events[0].at("event").get<std::string>());
+        const json & item = events[0].at("data").at("item");
+        assert_equals(std::string("function_call"), item.at("type").get<std::string>());
+        assert_equals(std::string("response.function_call_arguments.delta"), events[1].at("event").get<std::string>());
+        assert_equals(tool_diff.tool_call_delta.arguments, events[1].at("data").at("delta").get<std::string>());
     }
 }
 
@@ -6066,6 +6289,7 @@ int main(int argc, char ** argv) {
         test_msg_token_delimiters_split();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
+        test_responses_custom_tool_streaming();
         test_developer_role_to_system_workaround();
         test_template_generation_prompt();
         test_template_output_peg_parsers(detailed_debug);

@@ -1,7 +1,84 @@
 #include "server-chat.h"
 #include "server-common.h"
 
+#include <algorithm>
 #include <sstream>
+
+static std::string responses_custom_tool_unwrap_input(const std::string & arguments) {
+    const json parsed = json::parse(arguments, nullptr, false);
+    if (parsed.is_string()) {
+        return parsed.get<std::string>();
+    }
+    if (parsed.is_object() && parsed.size() == 1 && parsed.contains("input") && parsed.at("input").is_string()) {
+        return parsed.at("input").get<std::string>();
+    }
+    return arguments;
+}
+
+static bool responses_tool_names_contains(
+        const std::vector<std::string> & tool_names,
+        const std::string & name) {
+    return std::find(tool_names.begin(), tool_names.end(), name) != tool_names.end();
+}
+
+bool server_chat_responses_is_custom_tool_name(
+        const std::vector<std::string> & custom_tool_names,
+        const std::string & name) {
+    return responses_tool_names_contains(custom_tool_names, name);
+}
+
+json server_chat_responses_tool_call_output_item(
+        const common_chat_tool_call & tool_call,
+        const std::vector<std::string> & custom_tool_names,
+        bool in_progress) {
+    if (server_chat_responses_is_custom_tool_name(custom_tool_names, tool_call.name)) {
+        return json {
+            {"id",      "fc_" + tool_call.id},
+            {"type",    "custom_tool_call"},
+            {"status",  in_progress ? "in_progress" : "completed"},
+            {"call_id", "call_" + tool_call.id},
+            {"name",    tool_call.name},
+            {"input",   in_progress ? "" : responses_custom_tool_unwrap_input(tool_call.arguments)},
+        };
+    }
+
+    return json {
+        {"id",        "fc_" + tool_call.id},
+        {"type",      "function_call"},
+        {"status",    in_progress ? "in_progress" : "completed"},
+        {"arguments", in_progress ? "" : tool_call.arguments},
+        {"call_id",   "call_" + tool_call.id},
+        {"name",      tool_call.name},
+    };
+}
+
+static json responses_custom_tool_to_chatcmpl_function(const json & tool) {
+    // Chat Completions has no custom/freeform tool, so use one explicit string field.
+    // Responses rendering unwraps this field for custom_tool_call output items.
+    const std::string name = tool.at("name").get<std::string>();
+    const std::string description = json_value(tool, "description", std::string());
+    const std::string input_description = description.empty() ? "Freeform custom tool input." : description;
+
+    return json {
+        {"type", "function"},
+        {"function", json {
+            {"name", name},
+            {"description", description},
+            {"strict", true},
+            {"parameters", json {
+                {"type", "object"},
+                {"properties", json {
+                    {"input", json {
+                        {"type", "string"},
+                        {"description", input_description},
+                    }},
+                }},
+                {"required", json::array({"input"})},
+                {"additionalProperties", false},
+            }},
+        }},
+    };
+}
 
 json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     if (!response_body.contains("input")) {
@@ -14,7 +91,17 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     const json input_value = response_body.at("input");
     json chatcmpl_body = response_body;
     chatcmpl_body.erase("input");
+    chatcmpl_body.erase(SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES);
     std::vector<json> chatcmpl_messages;
+    std::vector<json> responses_tool_blocks;
+
+    if (response_body.contains("tools")) {
+        if (!response_body.at("tools").is_array()) {
+            throw std::invalid_argument("'tools' must be an array of objects");
+        }
+        responses_tool_blocks.push_back(response_body.at("tools"));
+        chatcmpl_body.erase("tools");
+    }
 
     if (response_body.contains("instructions")) {
         chatcmpl_messages.push_back({
@@ -42,6 +129,20 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
 
         for (json item : input_value) {
             bool merge_prev = !chatcmpl_messages.empty() && chatcmpl_messages.back().value("role", "") == "assistant";
+            auto add_tool_call = [&](const json & tool_call) {
+                if (merge_prev) {
+                    auto & prev_msg = chatcmpl_messages.back();
+                    if (!exists_and_is_array(prev_msg, "tool_calls")) {
+                        prev_msg["tool_calls"] = json::array();
+                    }
+                    prev_msg["tool_calls"].push_back(tool_call);
+                } else {
+                    chatcmpl_messages.push_back(json {
+                        {"role",       "assistant"},
+                        {"tool_calls", json::array({tool_call})}
+                    });
+                }
+            };
 
             if (exists_and_is_string(item, "content")) {
                 // #responses_create-input-input_item_list-input_message-content-text_input
@@ -176,24 +277,29 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                     {"type", "function"},
                 };
 
-                if (merge_prev) {
-                    auto & prev_msg = chatcmpl_messages.back();
-                    if (!exists_and_is_array(prev_msg, "tool_calls")) {
-                        prev_msg["tool_calls"] = json::array();
-                    }
-                    prev_msg["tool_calls"].push_back(tool_call);
-                } else {
-                    chatcmpl_messages.push_back(json {
-                        {"role",       "assistant"},
-                        {"tool_calls", json::array({tool_call})}
-                    });
-                }
+                add_tool_call(tool_call);
+            } else if (exists_and_is_string(item, "call_id") &&
+                exists_and_is_string(item, "input") &&
+                exists_and_is_string(item, "name") &&
+                exists_and_is_string(item, "type") &&
+                item.at("type") == "custom_tool_call"
+            ) {
+                // #responses_create-input-input_item_list-item-custom_tool_call
+                add_tool_call(json {
+                    {"function", json {
+                        {"arguments", json { {"input", item.at("input")} }.dump()},
+                        {"name",      item.at("name")},
+                    }},
+                    {"id",   item.at("call_id")},
+                    {"type", "function"},
+                });
             } else if (exists_and_is_string(item, "call_id") &&
                 (exists_and_is_string(item, "output") || exists_and_is_array(item, "output")) &&
                 exists_and_is_string(item, "type") &&
-                item.at("type") == "function_call_output"
+                (item.at("type") == "function_call_output" || item.at("type") == "custom_tool_call_output")
             ) {
                 // #responses_create-input-input_item_list-item-function_tool_call_output
+                // #responses_create-input-input_item_list-item-custom_tool_call_output
                 if (item.at("output").is_string()) {
                     chatcmpl_messages.push_back(json {
                         {"content",      item.at("output")},
@@ -239,6 +345,14 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                         {"reasoning_content", item.at("content")[0].at("text")},
                     });
                 }
+            } else if (exists_and_is_string(item, "type") &&
+                item.at("type") == "additional_tools"
+            ) {
+                // Responses Lite sends tool declarations as input items; they affect generation without becoming chat messages.
+                if (!exists_and_is_array(item, "tools")) {
+                    throw std::invalid_argument("'additional_tools' requires 'tools'");
+                }
+                responses_tool_blocks.push_back(item.at("tools"));
             } else {
                 throw std::invalid_argument("Cannot determine type of 'item'");
             }
@@ -249,32 +363,65 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
 
     chatcmpl_body["messages"] = chatcmpl_messages;
 
-    if (response_body.contains("tools")) {
-        if (!response_body.at("tools").is_array()) {
-            throw std::invalid_argument("'tools' must be an array of objects");
-        }
+    if (!responses_tool_blocks.empty()) {
         std::vector<json> chatcmpl_tools;
-        for (json resp_tool : response_body.at("tools")) {
-            json chatcmpl_tool;
+        std::vector<std::string> custom_tool_names;
+        std::vector<std::string> function_tool_names;
 
-            const std::string type = json_value(resp_tool, "type", std::string());
-            if (type != "function") {
-                // Non-function Responses tools have no Chat Completions equivalent.
-                SRV_WRN("unsupported Responses tool type '%s' skipped\n", type.c_str());
-                continue;
-            }
-            resp_tool.erase("type");
-            chatcmpl_tool["type"] = "function";
+        for (const json & responses_tools : responses_tool_blocks) {
+            for (json resp_tool : responses_tools) {
+                if (!resp_tool.is_object()) {
+                    throw std::invalid_argument("'tools' must be an array of objects");
+                }
 
-            if (!resp_tool.contains("strict")) {
-                resp_tool["strict"] = true;
+                const std::string type = json_value(resp_tool, "type", std::string());
+                if (type == "custom") {
+                    const std::string name = json_value(resp_tool, "name", std::string());
+                    if (name.empty()) {
+                        throw std::invalid_argument("'custom' tool requires 'name'");
+                    }
+                    if (responses_tool_names_contains(function_tool_names, name)) {
+                        throw std::invalid_argument("'custom' tool name conflicts with 'function' tool: " + name);
+                    }
+                    if (responses_tool_names_contains(custom_tool_names, name)) {
+                        throw std::invalid_argument("duplicate 'custom' tool name: " + name);
+                    }
+
+                    custom_tool_names.push_back(name);
+                    chatcmpl_tools.push_back(responses_custom_tool_to_chatcmpl_function(resp_tool));
+                    continue;
+                }
+
+                if (type != "function") {
+                    // Non-function Responses tools have no Chat Completions equivalent.
+                    SRV_WRN("unsupported Responses tool type '%s' skipped\n", type.c_str());
+                    continue;
+                }
+
+                const std::string name = json_value(resp_tool, "name", std::string());
+                if (!name.empty()) {
+                    if (responses_tool_names_contains(custom_tool_names, name)) {
+                        throw std::invalid_argument("'function' tool name conflicts with 'custom' tool: " + name);
+                    }
+                    function_tool_names.push_back(name);
+                }
+
+                json chatcmpl_tool;
+                resp_tool.erase("type");
+                chatcmpl_tool["type"] = "function";
+
+                if (!resp_tool.contains("strict")) {
+                    resp_tool["strict"] = true;
+                }
+                chatcmpl_tool["function"] = resp_tool;
+                chatcmpl_tools.push_back(chatcmpl_tool);
             }
-            chatcmpl_tool["function"] = resp_tool;
-            chatcmpl_tools.push_back(chatcmpl_tool);
         }
-        chatcmpl_body.erase("tools");
         if (!chatcmpl_tools.empty()) {
             chatcmpl_body["tools"] = chatcmpl_tools;
+        }
+        if (!custom_tool_names.empty()) {
+            chatcmpl_body[SERVER_CHAT_RESPONSES_CUSTOM_TOOL_NAMES] = custom_tool_names;
         }
     }
 
